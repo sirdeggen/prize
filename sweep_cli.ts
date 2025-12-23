@@ -58,7 +58,7 @@ interface utxoResponse {
     script: string
 }
 
-const wallet = new WalletClient()
+const wallet = new WalletClient('auto', 'deggen.com')
 
 const isBase58String = (s: string): boolean => {
     for (const c of s) {

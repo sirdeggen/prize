@@ -67,9 +67,10 @@ while (attemptCount < maxAttempts) {
     }
 
     // Candidate is a syntactically valid WIF; now check if it's the one we want.
-    if (candidateWif === targetWif) {
+    // Compare using canonical encoding produced by the SDK.
+    if (candidateKey.toWif() === targetWif) {
         foundKey = candidateKey
-        foundWif = candidateWif
+        foundWif = candidateKey.toWif()
         break
     }
 

@@ -1,0 +1,18 @@
+{
+  "name": "prize",
+  "version": "1.0.0",
+  "description": "",
+  "license": "ISC",
+  "author": "",
+  "type": "commonjs",
+  "main": "sweep.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "dependencies": {
+    "@bsv/sdk": "^1.9.29"
+  },
+  "devDependencies": {
+    "tsx": "^4.21.0"
+  }
+}

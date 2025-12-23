@@ -1,6 +1,64 @@
-import { Hash, PrivateKey, Utils } from '@bsv/sdk'
+import { Beef, Hash, P2PKH, PrivateKey, Transaction, Utils, WalletClient, type CreateActionInput, type PositiveIntegerOrZero, type SignActionSpend } from '@bsv/sdk'
 
 const base58chars = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+
+const maybeFetch: unknown = (globalThis as any).fetch
+if (typeof maybeFetch !== 'function') {
+    throw new Error('Global fetch() is not available. Use Node 18+ or provide a fetch polyfill.')
+}
+
+const fetchImpl: (input: string) => Promise<any> = (maybeFetch as (input: string) => Promise<any>).bind(globalThis)
+
+const requestQueue: { url: string; resolve: (value: any) => void; reject: (reason?: unknown) => void }[] = []
+let isProcessing = false
+let lastRequestTime = 0
+const MIN_INTERVAL = 334
+
+async function queuedFetch(url: string): Promise<any> {
+    return new Promise((resolve, reject) => {
+        requestQueue.push({ url, resolve, reject })
+        if (!isProcessing) {
+            processQueue()
+        }
+    })
+}
+
+async function processQueue() {
+    isProcessing = true
+    while (requestQueue.length > 0) {
+        const now = Date.now()
+        const timeSinceLast = now - lastRequestTime
+        if (timeSinceLast < MIN_INTERVAL) {
+            await new Promise(resolve => setTimeout(resolve, MIN_INTERVAL - timeSinceLast))
+        }
+        lastRequestTime = Date.now()
+        const item = requestQueue.shift()!
+        try {
+            const response = await fetchImpl(item.url)
+            item.resolve(response)
+        } catch (error) {
+            item.reject(error)
+        }
+    }
+    isProcessing = false
+}
+
+interface wocUTXO {
+    height: number
+    tx_pos: number
+    tx_hash: string
+    value: number
+    isSpentInMempoolTx: boolean
+}
+
+interface utxoResponse {
+    address: string
+    error: string
+    result: wocUTXO[]
+    script: string
+}
+
+const wallet = new WalletClient()
 
 const isBase58String = (s: string): boolean => {
     for (const c of s) {
@@ -90,18 +148,129 @@ for (let i = 0; i < base58chars.length; i++) {
     }
 }
 
-console.error(
-    JSON.stringify(
-        {
-            knownPrefix,
-            unknownSuffixLength,
-            varyingChars,
-            maxAttempts,
-            attemptCount,
-            validCount,
-            uniqueResults: results.size
-        },
-        null,
-        2
+const sweepKeyIfFunded = async (wif: string): Promise<{ address: string; balance: number; sweptTxid?: string }> => {
+    const privKey = PrivateKey.fromWif(wif)
+    const address = privKey.toAddress().toString()
+
+    const unspentRes = await queuedFetch(`https://api.whatsonchain.com/v1/bsv/main/address/${address}/unspent/all`)
+    const utxos = (await unspentRes.json()) as utxoResponse
+    const spendable = (utxos.result || []).filter(u => !u.isSpentInMempoolTx)
+    const balance = spendable.reduce((sum, u) => sum + u.value, 0)
+
+    if (spendable.length === 0) {
+        return { address, balance: 0 }
+    }
+
+    const utxosByTxid: { [txid: string]: { vout: number; value: number }[] } = {}
+    spendable.forEach(u => {
+        if (!utxosByTxid[u.tx_hash]) utxosByTxid[u.tx_hash] = []
+        utxosByTxid[u.tx_hash].push({ vout: u.tx_pos, value: u.value })
+    })
+
+    const beef = new Beef()
+    const inputs: CreateActionInput[] = []
+
+    for (const [txid, list] of Object.entries(utxosByTxid)) {
+        const beefRes = await queuedFetch(`https://api.whatsonchain.com/v1/bsv/main/tx/${txid}/beef`)
+        const beefHex = await beefRes.text()
+        const beefBytes = Utils.toArray(beefHex, 'hex')
+        beef.mergeBeef(beefBytes)
+
+        list.forEach(utxo => {
+            inputs.push({
+                inputDescription: 'from sweep_cli',
+                unlockingScriptLength: 108,
+                outpoint: txid + '.' + String(utxo.vout)
+            })
+        })
+    }
+
+    const { authenticated } = await wallet.isAuthenticated()
+    if (!authenticated) {
+        throw new Error('Unable to connect to wallet. Please run Metanet Desktop (or your local WalletClient provider).')
+    }
+
+    const { signableTransaction } = await wallet.createAction({
+        inputBEEF: beef.toBinary(),
+        description: 'Ingesting swept funds from recovered key',
+        inputs
+    })
+
+    if (!signableTransaction) {
+        throw new Error('Failed to create action')
+    }
+
+    const tx = Transaction.fromAtomicBEEF(signableTransaction.tx)
+
+    tx.inputs.forEach(input => {
+        input.unlockingScriptTemplate = new P2PKH().unlock(privKey)
+    })
+
+    await tx.sign()
+
+    const spends: Record<PositiveIntegerOrZero, SignActionSpend> = {}
+    tx.inputs.forEach((input, index) => {
+        spends[index as PositiveIntegerOrZero] = {
+            unlockingScript: input.unlockingScript!.toHex()
+        }
+    })
+
+    const { txid } = await wallet.signAction({
+        reference: signableTransaction.reference,
+        spends,
+        options: {
+            acceptDelayedBroadcast: false,
+            returnTXIDOnly: true
+        }
+    })
+
+    if (!txid) {
+        throw new Error('Failed to broadcast transaction')
+    }
+
+    return { address, balance, sweptTxid: txid }
+}
+
+;(async () => {
+    const funded: { wif: string; address: string; balance: number }[] = []
+    const swept: { wif: string; address: string; balance: number; txid: string }[] = []
+
+    for (const wif of results) {
+        const privKey = PrivateKey.fromWif(wif)
+        const address = privKey.toAddress().toString()
+        const unspentRes = await queuedFetch(`https://api.whatsonchain.com/v1/bsv/main/address/${address}/unspent/all`)
+        const utxos = (await unspentRes.json()) as utxoResponse
+        const spendable = (utxos.result || []).filter(u => !u.isSpentInMempoolTx)
+        const balance = spendable.reduce((sum, u) => sum + u.value, 0)
+        if (balance <= 0) continue
+
+        funded.push({ wif, address, balance })
+
+        const res = await sweepKeyIfFunded(wif)
+        if (res.sweptTxid) {
+            swept.push({ wif, address: res.address, balance: res.balance, txid: res.sweptTxid })
+            console.log(JSON.stringify({ address: res.address, balance: res.balance, txid: res.sweptTxid }))
+        }
+    }
+
+    console.error(
+        JSON.stringify(
+            {
+                knownPrefix,
+                unknownSuffixLength,
+                varyingChars,
+                maxAttempts,
+                attemptCount,
+                validCount,
+                uniqueResults: results.size,
+                fundedCount: funded.length,
+                sweptCount: swept.length
+            },
+            null,
+            2
+        )
     )
-)
+})().catch(err => {
+    console.error(err)
+    process.exit(1)
+})
